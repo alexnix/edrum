@@ -45,6 +45,17 @@ struct DrumPad {
   bool noteActive;       // Is note currently on?
 };
 
+// ─── Digital Button Structure ──────────────────────────────────────────────
+struct DigitalButton {
+  byte pin;              // Digital pin number
+  byte note;             // MIDI note number
+  bool lastState;        // Last stable state (HIGH = released, LOW = pressed)
+  bool noteActive;       // Is note currently on?
+  unsigned long lastDebounceTime; // Last time the input changed
+};
+
+const unsigned long DEBOUNCE_DELAY_MS = 20;  // Debounce time for digital inputs
+
 // ═══════════════════════════════════════════════════════════════════════════
 // ██  PAD CONFIGURATION - Add your pads here!  ██████████████████████████████
 // ═══════════════════════════════════════════════════════════════════════════
@@ -59,6 +70,17 @@ DrumPad pads[] = {
 };
 
 const int NUM_PADS = sizeof(pads) / sizeof(pads[0]);
+
+// ═══════════════════════════════════════════════════════════════════════════
+// ██  DIGITAL BUTTON CONFIGURATION  █████████████████████████████████████████
+// ═══════════════════════════════════════════════════════════════════════════
+// Format: { digitalPin, midiNote, HIGH, false, 0 }
+DigitalButton buttons[] = {
+  { 2, NOTE_HH_PEDAL, HIGH, false, 0 },  // Hi-hat pedal
+  { 3, NOTE_BASS,     HIGH, false, 0 },  // Bass drum
+};
+
+const int NUM_BUTTONS = sizeof(buttons) / sizeof(buttons[0]);
 
 void sendMidi3(byte status, byte data1, byte data2) {
   Serial.write(status);
@@ -111,6 +133,33 @@ void calibrateNoiseFloors() {
   }
 }
 
+// Process a single digital button with debouncing
+void processButton(DigitalButton &btn) {
+  unsigned long now = millis();
+  bool reading = digitalRead(btn.pin);
+  
+  // Reset debounce timer if input changed
+  if (reading != btn.lastState) {
+    btn.lastDebounceTime = now;
+  }
+  
+  // Only act if signal has been stable for debounce period
+  if ((now - btn.lastDebounceTime) > DEBOUNCE_DELAY_MS) {
+    // Button pressed (LOW because INPUT_PULLUP)
+    if (reading == LOW && !btn.noteActive) {
+      sendNoteOn(MIDI_CHANNEL, btn.note, 100);  // Fixed velocity for buttons
+      btn.noteActive = true;
+    }
+    // Button released
+    else if (reading == HIGH && btn.noteActive) {
+      sendNoteOff(MIDI_CHANNEL, btn.note, 0);
+      btn.noteActive = false;
+    }
+  }
+  
+  btn.lastState = reading;
+}
+
 // Process a single drum pad
 void processPad(DrumPad &pad) {
   unsigned long now = millis();
@@ -143,6 +192,9 @@ void processPad(DrumPad &pad) {
 }
 
 void setup() {
+  pinMode(2, INPUT_PULLUP);
+  pinMode(3, INPUT_PULLUP);
+
   // Hairless likes 115200 by default – match this in the bridge app
   Serial.begin(115200);
   
@@ -155,6 +207,11 @@ void loop() {
   // Process all drum pads
   for (int i = 0; i < NUM_PADS; i++) {
     processPad(pads[i]);
+  }
+  
+  // Process all digital buttons
+  for (int i = 0; i < NUM_BUTTONS; i++) {
+    processButton(buttons[i]);
   }
   
   // Small delay to avoid overwhelming the serial port
