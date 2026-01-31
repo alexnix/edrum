@@ -1,33 +1,28 @@
-// Send a bass drum (MIDI note 36) every 5 seconds over serial.
+// Send MIDI drum notes based on piezo sensor hits.
 // Use a Serial→MIDI bridge on the computer (Hairless, SerialMIDI, etc).
 
 const byte MIDI_CHANNEL = 9;            // Channel 10 in MIDI (0-based)
-// Core GM Drum Notes (Channel 10)
 
+// ─── GM Drum Note Definitions ──────────────────────────────────────────────
 // Kick
 const byte NOTE_BASS           = 36;
-
 // Snare / rim
 const byte NOTE_SNARE          = 38;
-const byte NOTE_SIDE_STICK     = 37;  // rimshot / stick hit
-
+const byte NOTE_SIDE_STICK     = 37;
 // Hi-Hats
 const byte NOTE_CLOSED_HH      = 42;
 const byte NOTE_HH_PEDAL       = 44;
 const byte NOTE_OPEN_HH        = 46;
-
 // Toms
 const byte NOTE_FLOOR_TOM_LOW  = 41;
 const byte NOTE_LOW_TOM        = 45;
 const byte NOTE_MID_TOM        = 47;
 const byte NOTE_HIGH_TOM       = 50;
-
 // Cymbals
 const byte NOTE_CRASH          = 49;
 const byte NOTE_RIDE           = 51;
 const byte NOTE_RIDE_BELL      = 53;
 const byte NOTE_CRASH_2        = 57;
-
 // Wood & percussion
 const byte NOTE_WOOD_BLOCK_LOW = 76;
 const byte NOTE_WOOD_BLOCK_HI  = 77;
@@ -41,10 +36,29 @@ const byte  VELOCITY_MIN         = 20;   // Minimum MIDI velocity (soft hit)
 const byte  VELOCITY_MAX         = 127;  // Maximum MIDI velocity (hard hit)
 const int   SENSOR_MAX           = 700;  // Expected max sensor reading (adjust per piezo)
 
-// ─── Per-Pad State ─────────────────────────────────────────────────────────
-int  snareNoiseFloor       = 0;
-unsigned long snareLastHit = 0;
-bool snareNoteActive       = false;
+// ─── Drum Pad Structure ────────────────────────────────────────────────────
+struct DrumPad {
+  byte pin;              // Analog pin (A0, A1, etc.)
+  byte note;             // MIDI note number
+  int  noiseFloor;       // Calibrated noise floor
+  unsigned long lastHit; // Timestamp of last hit
+  bool noteActive;       // Is note currently on?
+};
+
+// ═══════════════════════════════════════════════════════════════════════════
+// ██  PAD CONFIGURATION - Add your pads here!  ██████████████████████████████
+// ═══════════════════════════════════════════════════════════════════════════
+// Format: { analogPin, midiNote, 0, 0, false }
+DrumPad pads[] = {
+  { A0, NOTE_SNARE, 0, 0, false },
+  { A1, NOTE_CLOSED_HH,      0, 0, false },
+  // { A2, NOTE_CLOSED_HH, 0, 0, false },
+  // { A3, NOTE_CRASH,     0, 0, false },
+  // { A4, NOTE_HIGH_TOM,  0, 0, false },
+  // { A5, NOTE_RIDE,      0, 0, false },
+};
+
+const int NUM_PADS = sizeof(pads) / sizeof(pads[0]);
 
 void sendMidi3(byte status, byte data1, byte data2) {
   Serial.write(status);
@@ -70,7 +84,7 @@ byte sensorToVelocity(int sensorValue) {
 }
 
 // Scan for peak value over SCAN_TIME_MS to capture the true hit strength
-int scanForPeak(int pin, int initialValue) {
+int scanForPeak(byte pin, int initialValue) {
   int peak = initialValue;
   unsigned long scanStart = millis();
   
@@ -83,54 +97,64 @@ int scanForPeak(int pin, int initialValue) {
   return peak;
 }
 
-// Calibrate noise floor by sampling when idle
-void calibrateNoiseFloor() {
-  long sum = 0;
+// Calibrate noise floor for all pads by sampling when idle
+void calibrateNoiseFloors() {
   const int samples = 50;
   
-  for (int i = 0; i < samples; i++) {
-    sum += analogRead(A0);
-    delay(2);
+  for (int p = 0; p < NUM_PADS; p++) {
+    long sum = 0;
+    for (int i = 0; i < samples; i++) {
+      sum += analogRead(pads[p].pin);
+      delay(2);
+    }
+    pads[p].noiseFloor = (sum / samples) + 2;  // Add small margin
   }
-  snareNoiseFloor = (sum / samples) + 2;  // Add small margin
+}
+
+// Process a single drum pad
+void processPad(DrumPad &pad) {
+  unsigned long now = millis();
+  int sensorValue = analogRead(pad.pin);
+  
+  // Calculate dynamic threshold based on noise floor
+  int threshold = max((int)(pad.noiseFloor * THRESHOLD_MULTIPLIER), MIN_THRESHOLD);
+  
+  // ─── Hit Detection with Peak Scanning ───────────────────────────────────
+  if (!pad.noteActive && sensorValue > threshold) {
+    // Check retrigger timing (debounce)
+    if (now - pad.lastHit > RETRIGGER_MS) {
+      // Scan for the actual peak of the hit
+      int peak = scanForPeak(pad.pin, sensorValue);
+      
+      // Convert peak to velocity (harder hit = higher velocity)
+      byte velocity = sensorToVelocity(peak);
+      
+      sendNoteOn(MIDI_CHANNEL, pad.note, velocity);
+      pad.noteActive = true;
+      pad.lastHit = now;
+    }
+  }
+  
+  // ─── Note Off after signal settles ──────────────────────────────────────
+  if (pad.noteActive && sensorValue <= pad.noiseFloor + 5) {
+    sendNoteOff(MIDI_CHANNEL, pad.note, 0);
+    pad.noteActive = false;
+  }
 }
 
 void setup() {
   // Hairless likes 115200 by default – match this in the bridge app
   Serial.begin(115200);
   
-  // Calibrate noise floor at startup (keep pads still!)
+  // Calibrate noise floor for all pads at startup (keep pads still!)
   delay(100);
-  calibrateNoiseFloor();
+  calibrateNoiseFloors();
 }
 
 void loop() {
-  unsigned long now = millis();
-  int snareSensor = analogRead(A0);
-  
-  // Calculate dynamic threshold based on noise floor
-  int threshold = max((int)(snareNoiseFloor * THRESHOLD_MULTIPLIER), MIN_THRESHOLD);
-  
-  // ─── Hit Detection with Peak Scanning ───────────────────────────────────
-  if (!snareNoteActive && snareSensor > threshold) {
-    // Check retrigger timing (debounce)
-    if (now - snareLastHit > RETRIGGER_MS) {
-      // Scan for the actual peak of the hit
-      int peak = scanForPeak(A0, snareSensor);
-      
-      // Convert peak to velocity (harder hit = higher velocity)
-      byte velocity = sensorToVelocity(peak);
-      
-      sendNoteOn(MIDI_CHANNEL, NOTE_SNARE, velocity);
-      snareNoteActive = true;
-      snareLastHit = now;
-    }
-  }
-  
-  // ─── Note Off after signal settles ──────────────────────────────────────
-  if (snareNoteActive && snareSensor <= snareNoiseFloor + 5) {
-    sendNoteOff(MIDI_CHANNEL, NOTE_SNARE, 0);
-    snareNoteActive = false;
+  // Process all drum pads
+  for (int i = 0; i < NUM_PADS; i++) {
+    processPad(pads[i]);
   }
   
   // Small delay to avoid overwhelming the serial port
