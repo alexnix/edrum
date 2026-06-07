@@ -43,6 +43,7 @@ struct DrumPad {
   int  noiseFloor;       // Calibrated noise floor
   unsigned long lastHit; // Timestamp of last hit
   bool noteActive;       // Is note currently on?
+  byte activeNote;       // Note sent on NoteOn, used to match NoteOff
 };
 
 // ─── Digital Button Structure ──────────────────────────────────────────────
@@ -56,17 +57,19 @@ struct DigitalButton {
 
 const unsigned long DEBOUNCE_DELAY_MS = 20;  // Debounce time for digital inputs
 
+bool hiHatOpen = true;  // Tracks pedal state: true = open (pedal up), false = closed (pedal down)
+
 // ═══════════════════════════════════════════════════════════════════════════
 // ██  PAD CONFIGURATION - Add your pads here!  ██████████████████████████████
 // ═══════════════════════════════════════════════════════════════════════════
 // Format: { analogPin, midiNote, 0, 0, false }
 DrumPad pads[] = {
-  { A0, NOTE_SNARE, 0, 0, false },
-  { A1, NOTE_CLOSED_HH,      0, 0, false },
-  // { A2, NOTE_CLOSED_HH, 0, 0, false },
-  // { A3, NOTE_CRASH,     0, 0, false },
-  // { A4, NOTE_HIGH_TOM,  0, 0, false },
-  // { A5, NOTE_RIDE,      0, 0, false },
+  { A0, NOTE_SNARE,     0, 0, false, 0 },
+  { A1, NOTE_CLOSED_HH, 0, 0, false, 0 },
+  // { A2, NOTE_CLOSED_HH, 0, 0, false, 0 },
+  // { A3, NOTE_CRASH,     0, 0, false, 0 },
+  // { A4, NOTE_HIGH_TOM,  0, 0, false, 0 },
+  // { A5, NOTE_RIDE,      0, 0, false, 0 },
 };
 
 const int NUM_PADS = sizeof(pads) / sizeof(pads[0]);
@@ -164,29 +167,36 @@ void processButton(DigitalButton &btn) {
 void processPad(DrumPad &pad) {
   unsigned long now = millis();
   int sensorValue = analogRead(pad.pin);
-  
+
+  // Resolve the actual note to send (hi-hat pad switches between open/closed based on pedal)
+  byte note = pad.note;
+  if (note == NOTE_CLOSED_HH) {
+    note = hiHatOpen ? NOTE_OPEN_HH : NOTE_CLOSED_HH;
+  }
+
   // Calculate dynamic threshold based on noise floor
   int threshold = max((int)(pad.noiseFloor * THRESHOLD_MULTIPLIER), MIN_THRESHOLD);
-  
+
   // ─── Hit Detection with Peak Scanning ───────────────────────────────────
   if (!pad.noteActive && sensorValue > threshold) {
     // Check retrigger timing (debounce)
     if (now - pad.lastHit > RETRIGGER_MS) {
       // Scan for the actual peak of the hit
       int peak = scanForPeak(pad.pin, sensorValue);
-      
+
       // Convert peak to velocity (harder hit = higher velocity)
       byte velocity = sensorToVelocity(peak);
-      
-      sendNoteOn(MIDI_CHANNEL, pad.note, velocity);
+
+      sendNoteOn(MIDI_CHANNEL, note, velocity);
+      pad.activeNote = note;
       pad.noteActive = true;
       pad.lastHit = now;
     }
   }
-  
+
   // ─── Note Off after signal settles ──────────────────────────────────────
   if (pad.noteActive && sensorValue <= pad.noiseFloor + 5) {
-    sendNoteOff(MIDI_CHANNEL, pad.note, 0);
+    sendNoteOff(MIDI_CHANNEL, pad.activeNote, 0);
     pad.noteActive = false;
   }
 }
@@ -212,6 +222,13 @@ void loop() {
   // Process all digital buttons
   for (int i = 0; i < NUM_BUTTONS; i++) {
     processButton(buttons[i]);
+  }
+
+  // Keep hi-hat open/closed state in sync with the pedal
+  for (int i = 0; i < NUM_BUTTONS; i++) {
+    if (buttons[i].note == NOTE_HH_PEDAL) {
+      hiHatOpen = !buttons[i].noteActive;
+    }
   }
   
   // Small delay to avoid overwhelming the serial port
